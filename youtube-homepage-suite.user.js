@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Homepage Suite
 // @namespace    ScriptCatCore.YT
-// @version      8.1.0
+// @version      8.1.1
 // @description  Modulares Power-User-Toolkit für YouTube: Feed-Filter, Player-Control, Decluttering, SponsorBlock, Transkript-Export, Shortcuts. CSS-first, SPA-fest, Trusted-Types-sicher.
 // @author       ScriptCat-Core
 // @match        *://www.youtube.com/*
@@ -1146,28 +1146,113 @@ body > .yts-toast { position: fixed; bottom: 32px; }
     // ════════════════════════════════════════════════════════════
 
     const Transcript = {
-        async openPanel() {
-            let list = $('ytd-transcript-segment-list-renderer');
-            if (list) return list;
+        running: false,
+        rowSelectors: ['transcript-segment-view-model', 'ytd-transcript-segment-renderer'],
+        panelSelector: '[target-id*="transcript" i], [panel-identifier*="transcript" i], ytd-transcript-segment-list-renderer',
 
-            const direct = $$('button, yt-button-shape button')
-                .find(b => /transkript|transcript/i.test(b.textContent || b.getAttribute('aria-label') || ''));
-            if (direct) direct.click();
-            else {
-                $('#description-inline-expander tp-yt-paper-button#expand, #expand')?.click();
-                const later = $$('button')
-                    .find(b => /transkript|transcript/i.test(b.textContent || b.getAttribute('aria-label') || ''));
-                later?.click();
-            }
-            list = await waitFor('ytd-transcript-segment-list-renderer', 6000);
-            return list;
+        visible(el) {
+            return !!el && !el.closest('[hidden], [aria-hidden="true"]') &&
+                el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+        },
+
+        videoId() {
+            return location.pathname === '/watch' ? new URL(location.href).searchParams.get('v') : null;
+        },
+
+        current(id) {
+            if (!id || this.videoId() !== id) return false;
+            const watch = $('ytd-watch-flexy[video-id]');
+            return !watch || watch.getAttribute('video-id') === id;
+        },
+
+        button() {
+            const label = /^(?:transkript(?: anzeigen| öffnen)?|(?:show|view|open) transcript|transcript)$/i;
+            return $$('button, [role="button"]').find(b =>
+                b.id !== 'yts-transcript-btn' && !b.closest('#yts-transcript-btn') &&
+                !b.disabled && b.getAttribute('aria-disabled') !== 'true' && this.visible(b) &&
+                [b.getAttribute('aria-label'), b.getAttribute('title'), b.textContent]
+                    .some(s => s && label.test(s.trim().replace(/\s+/g, ' '))));
+        },
+
+        async until(read, timeout, id) {
+            const deadline = performance.now() + timeout;
+            do {
+                if (this.videoId() !== id) return null;
+                if (this.current(id)) {
+                    const value = read();
+                    if (value) return value;
+                }
+                await new Promise(resolve => setTimeout(resolve, 150));
+            } while (performance.now() < deadline);
+            return null;
         },
 
         parse(list) {
-            return $$('ytd-transcript-segment-renderer', list).map((seg) => ({
-                time: text(seg, '.segment-timestamp'),
-                line: text(seg, '.segment-text, yt-formatted-string.segment-text')
-            })).filter(s => s.line);
+            const read = (el, selectors) => {
+                for (const selector of selectors) {
+                    const node = $(selector, el);
+                    const value = (node?.textContent || '').trim().replace(/\s+/g, ' ');
+                    if (value) return value;
+                }
+                return '';
+            };
+            return list.map(seg => ({
+                time: read(seg, ['.ytwTranscriptSegmentViewModelTimestamp', '.segment-timestamp']),
+                line: read(seg, ['.segment-text', 'span[role="text"]:not(.ytwTranscriptSegmentViewModelTimestampA11yLabel)', '.ytwTranscriptSegmentViewModelSegmentText', '.ytAttributedStringHost'])
+            })).filter(row => row.line);
+        },
+
+        readRows() {
+            // Prefer the active modern renderer; keep the classic renderer for older variants.
+            for (const selector of this.rowSelectors) {
+                const groups = new Map();
+                for (const row of $$(selector)) {
+                    if (!this.visible(row)) continue;
+                    const panel = row.closest(this.panelSelector + ', ytd-engagement-panel-section-list-renderer') || document;
+                    if (!groups.has(panel)) groups.set(panel, []);
+                    groups.get(panel).push(row);
+                }
+                const candidates = Array.from(groups.values(), group => this.parse(group))
+                    .filter(rows => rows.length).sort((a, b) => b.length - a.length);
+                if (candidates.length) return candidates[0];
+            }
+            return [];
+        },
+
+        async waitRows(id, timeout) {
+            let previous = '', stable = 0;
+            return this.until(() => {
+                const rows = this.readRows();
+                if (!rows.length) { previous = ''; stable = 0; return null; }
+                const signature = JSON.stringify(rows);
+                stable = signature === previous ? stable + 1 : 0;
+                previous = signature;
+                return stable >= 2 ? rows : null;
+            }, timeout, id);
+        },
+
+        async openPanel(id) {
+            const initial = await this.waitRows(id, 750);
+            if (initial) return { rows: initial };
+            if (this.videoId() !== id) return { reason: 'Video gewechselt' };
+
+            let button = this.button();
+            let panel = $$(this.panelSelector).some(el => this.visible(el));
+            if (!panel && !button) {
+                const expand = $$('#description-inline-expander #expand, ytd-watch-metadata #description #expand')
+                    .find(el => this.visible(el));
+                expand?.click();
+                button = await this.until(() => this.button(), 4000, id);
+                panel = $$(this.panelSelector).some(el => this.visible(el));
+            }
+            if (!panel && button && this.current(id)) button.click();
+            const rows = await this.waitRows(id, 12000);
+            if (rows) return { rows };
+            if (this.videoId() !== id) return { reason: 'Video gewechselt' };
+            panel = panel || $$(this.panelSelector).some(el => this.visible(el));
+            return { reason: panel || button
+                ? 'Transkript geöffnet, aber keine lesbaren Zeilen gefunden'
+                : 'Transkript-Schaltfläche oder Panel nicht gefunden' };
         },
 
         toSeconds(stamp) {
@@ -1188,22 +1273,37 @@ body > .yts-toast { position: fixed; bottom: 32px; }
             if (kind === 'md') return `# ${title}\n\n${location.href}\n\n${rows.map(r => `- \`${r.time}\` ${r.line}`).join('\n')}\n`;
             return rows.map((r, i) => {
                 const start = this.toSeconds(r.time);
-                const end = i + 1 < rows.length ? this.toSeconds(rows[i + 1].time) : start + 4;
+                const end = i + 1 < rows.length ? Math.max(start + 1, this.toSeconds(rows[i + 1].time)) : start + 4;
                 return `${i + 1}\n${this.srtTime(start)} --> ${this.srtTime(end)}\n${r.line}\n`;
             }).join('\n');
         },
 
         async run() {
-            toast('Transkript wird gelesen …', 2500);
-            const list = await this.openPanel();
-            if (!list) { toast('Kein Transkript verfügbar'); return; }
-            const rows = this.parse(list);
-            if (!rows.length) { toast('Transkript leer'); return; }
-            const title = text(document, 'h1.ytd-watch-metadata, h1.title') || 'transkript';
-            const kind = opt('transcriptFormat');
-            const ext = kind === 'md' ? 'md' : kind === 'srt' ? 'srt' : 'txt';
-            download(`${sanitize(title)}.${ext}`, this.format(rows, kind, title));
-            toast(`${rows.length} Zeilen exportiert`);
+            if (this.running) return;
+            const id = this.videoId();
+            if (!id) { toast('Bitte ein YouTube-Video öffnen'); return; }
+            this.running = true;
+            try {
+                toast('Transkript wird gelesen …', 2500);
+                const result = await this.openPanel(id);
+                if (!this.current(id)) { toast('Video gewechselt – Export abgebrochen'); return; }
+                if (!result.rows?.length) { toast(result.reason, 4000); return; }
+                const rows = result.rows;
+                const title = text(document, 'h1.ytd-watch-metadata, h1.title') || 'transkript';
+                const kind = opt('transcriptFormat');
+                if (kind === 'srt' && rows.some(r => !/^(?:\d+:)?\d+:\d{2}$/.test(r.time))) {
+                    toast('Zeitmarken fehlen – bitte TXT oder Markdown verwenden', 4000);
+                    return;
+                }
+                const ext = kind === 'md' ? 'md' : kind === 'srt' ? 'srt' : 'txt';
+                download(sanitize(title) + '.' + ext, this.format(rows, kind, title));
+                toast(rows.length + ' Zeilen exportiert');
+            } catch (error) {
+                warn('Transcript export failed', error);
+                toast('Transkript-Export fehlgeschlagen', 4000);
+            } finally {
+                this.running = false;
+            }
         },
 
         injectButton() {
